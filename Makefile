@@ -7,7 +7,7 @@ LDLIBS :=
 
 TARGET := build/wavelet_demo
 
-LIB_SOURCES := src/bit_vector.cpp src/wavelet_matrix.cpp
+LIB_SOURCES := src/bit_vector.cpp src/wavelet_matrix.cpp src/bwt.cpp
 LIB_OBJECTS := $(patsubst %.cpp,build/%.o,$(LIB_SOURCES))
 
 MAIN_OBJECT := build/main.o
