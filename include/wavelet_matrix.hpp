@@ -9,7 +9,7 @@
 
 class WaveletMatrix {
 public:
-  explicit WaveletMatrix(const std::vector<std::uint32_t> &data);
+  explicit WaveletMatrix(const std::vector<std::uint32_t> &data, bool parallel = false);
 
   std::uint32_t access(std::size_t i) const;
   std::size_t rank(std::uint32_t value, std::size_t end) const;

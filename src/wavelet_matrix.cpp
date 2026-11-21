@@ -1,14 +1,26 @@
 #include "wavelet_matrix.hpp"
 
+#include <algorithm>
 #include <bit>
 #include <stdexcept>
 
-WaveletMatrix::WaveletMatrix(const std::vector<std::uint32_t> &data)
+WaveletMatrix::WaveletMatrix(const std::vector<std::uint32_t> &data, bool parallel)
     : size_(data.size()), height_(1), max_value_(0) {
-  for (std::size_t i = 0; i < data.size(); ++i) {
-    // it's better to use std::max_element when the data scale is small.
-    if (data[i] > max_value_)
-      max_value_ = data[i];
+  // Align block boundaries to 64-bit words so bits.set has a single
+  // writer per word even when adjacent blocks run on different threads.
+  constexpr std::size_t parallel_block_size = 8192;
+  const bool use_parallel = parallel && size_ > parallel_block_size;
+  const auto block_size = use_parallel ? parallel_block_size : std::max(size_, std::size_t{1});
+  const auto blocks = size_ / block_size + (size_ % block_size != 0);
+
+  if (use_parallel) {
+    std::uint32_t maximum = 0;
+    #pragma omp parallel for schedule(static) reduction(max:maximum)
+    for (std::size_t i = 0; i < size_; ++i)
+      maximum = std::max(maximum, data[i]);
+    max_value_ = maximum;
+  } else if (!data.empty()) {
+    max_value_ = *std::max_element(data.begin(), data.end());
   }
 
   if (max_value_ != 0)
@@ -26,30 +38,34 @@ WaveletMatrix::WaveletMatrix(const std::vector<std::uint32_t> &data)
     levels_.emplace_back(size_);
     auto &bits = levels_.back();
 
-    std::size_t zero_count = 0;
-
-    for (std::size_t i = 0; i < size_; ++i) {
-      const bool bit = ((current[i] >> shift) & 1U) != 0;
-
-      bits.set(i, bit);
-
-      if (!bit)
-        ++zero_count;
+    // In serial mode the whole level is one block.
+    #pragma omp parallel for schedule(static) if(use_parallel)
+    for (std::size_t block = 0; block < blocks; ++block) {
+      const auto begin = block * block_size;
+      const auto end = std::min(size_, begin + block_size);
+      for (auto i = begin; i < end; ++i)
+        bits.set(i, (current[i] >> shift) & 1U);
     }
 
     bits.build_rank();
+    const auto zero_count = bits.rank0(size_);
     zeros_.push_back(zero_count);
 
-    std::size_t zero_pos = 0;
-    std::size_t one_pos = zero_count;
-
-    for (std::size_t i = 0; i < size_; ++i) {
-      if (bits.access(i))
-        next[one_pos++] = current[i];
-      else
-        next[zero_pos++] = current[i];
+    // Skip the zeros and ones already assigned to earlier blocks in each group.
+    #pragma omp parallel for schedule(static) if(use_parallel)
+    for (std::size_t block = 0; block < blocks; ++block) {
+      const auto begin = block * block_size;
+      const auto end = std::min(size_, begin + block_size);
+      const auto ones_before = bits.rank1(begin);
+      auto zero_pos = begin - ones_before;
+      auto one_pos = zero_count + ones_before;
+      for (auto i = begin; i < end; ++i) {
+        if (bits.access(i))
+          next[one_pos++] = current[i];
+        else
+          next[zero_pos++] = current[i];
+      }
     }
-
     current.swap(next);
   }
 }
