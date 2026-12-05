@@ -1,1 +1,5 @@
 build
+/results/
+/presentation/
+/sync.sh
+__pycache__/
