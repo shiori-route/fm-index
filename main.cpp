@@ -1,10 +1,11 @@
+#include "benchmark_options.hpp"
 #include "fm_index.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <cmath>
 #include <exception>
+#include <iomanip>
 #include <iostream>
 #include <numeric>
 #include <omp.h>
@@ -17,48 +18,6 @@
 namespace {
 using Clock = std::chrono::steady_clock;
 using Positions = std::vector<std::size_t>;
-
-struct Options {
-    std::size_t n = 1'000'000, repeats = 3, bit_width = 8;
-    std::size_t query_count = 1000, pattern_length = 8;
-    bool parallel = false, build_only = false;
-};
-
-Options parse_options(int argc, char** argv) {
-    Options options;
-    std::vector<std::string_view> args;
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
-        if (arg == "--parallel")
-            options.parallel = true;
-        else if (arg == "--build-only")
-            options.build_only = true;
-        else
-            args.push_back(arg);
-    }
-    if (args.size() > 5)
-        throw std::invalid_argument(std::string("Usage: ") + argv[0] +
-            " [N] [repeats] [bit_width] [query_count] [pattern_length] [--build-only] [--parallel]");
-
-    auto argument = [&](std::size_t index, std::size_t fallback) {
-        if (index >= args.size()) return fallback;
-        const auto arg = args[index];
-        const auto end = arg.data() + arg.size();
-        std::size_t value{};
-        const auto [ptr, error] = std::from_chars(arg.data(), end, value);
-        if (error != std::errc{} || ptr != end || value == 0)
-            throw std::invalid_argument("Expected a positive integer");
-        return value;
-    };
-    options.n              = argument(0, options.n);
-    options.repeats        = argument(1, options.repeats);
-    options.bit_width      = argument(2, options.bit_width);
-    options.query_count    = argument(3, options.query_count);
-    options.pattern_length = argument(4, options.pattern_length);
-    if (options.bit_width > 8)
-        throw std::out_of_range("bit_width must be 1-8");
-    return options;
-}
 
 struct Workload {
     std::string text;
@@ -119,52 +78,29 @@ struct QueryTimes {
     std::size_t checksum = 0;
 };
 
-QueryTimes run_queries(const FMIndex& index, const Workload& work, bool parallel) {
+QueryTimes run_queries(const FMIndex& index, const Workload& work) {
     QueryTimes times;
-    const auto n = work.patterns.size();
-    std::vector<std::size_t> counts(n);
+    const std::vector<std::string_view> patterns(work.patterns.begin(), work.patterns.end());
     auto start = Clock::now();
-    if (parallel) {
-        #pragma omp parallel for schedule(static) if(n > 1)
-        for (std::size_t q = 0; q < n; ++q)
-            counts[q] = index.count(work.patterns[q]);
-    } else {
-        for (std::size_t q = 0; q < n; ++q)
-            counts[q] = index.count(work.patterns[q]);
-    }
+    const auto counts = index.count_batch(patterns.data(), patterns.size());
     times.count = elapsed_ms(start);
 
-    if (!parallel) {
-        for (std::size_t q = 0; q < n; ++q) {
-            start = Clock::now();
-            const auto positions = index.locate(work.patterns[q]);
-            times.locate += elapsed_ms(start);
-            times.checksum += verify(work, q, counts[q], positions);
-        }
-        return times;
-    }
+    // Keep the same batches for all backends. Even a single very frequent
+    // pattern must fit, but a batch need not retain every query's matches.
+    constexpr std::size_t hit_budget = 1 << 20;
+    for (std::size_t first = 0; first < patterns.size();) {
+        auto end = first + 1;
+        auto hits = counts[first];
+        while (end < patterns.size() && end - first < 4096 &&
+               hits <= hit_budget && counts[end] <= hit_budget - hits)
+            hits += counts[end++];
 
-    // Bound live result sets. Verify after each timed batch.
-    const auto capacity = std::min(n, std::size_t{4} * omp_get_max_threads());
-    std::vector<Positions> results(capacity);
-    for (std::size_t first = 0; first < n;) {
-        const auto batch = std::min(capacity, n - first);
-        std::exception_ptr failure;
         start = Clock::now();
-        #pragma omp parallel for schedule(dynamic, 1) if(batch > 1)
-        for (std::size_t i = 0; i < batch; ++i) {
-            try {
-                results[i] = index.locate(work.patterns[first + i]);
-            } catch (...) {
-                #pragma omp critical(locate_error)
-                failure = std::current_exception();
-            }
-        }
+        const auto positions = index.locate_batch(patterns.data() + first, end - first);
         times.locate += elapsed_ms(start);
-        if (failure) std::rethrow_exception(failure);
-        for (std::size_t i = 0; i < batch; ++i)
-            times.checksum += verify(work, first + i, counts[first + i], results[i]);
-        first += batch;
+        for (auto q = first; q < end; ++q)
+            times.checksum += verify(work, q, counts[q], positions[q - first]);
+        first = end;
     }
     return times;
 }
@@ -180,34 +116,59 @@ void report(std::string_view name, const std::vector<double>& samples) {
 }
 
 void benchmark(const Options& options) {
-    std::cout << "=== Configuration ===\n"
-              << "Execution: " << (options.parallel ? "OpenMP" : "serial") << '\n'
-              << "Max threads: " << (options.parallel ? omp_get_max_threads() : 1) << '\n'
-              << "N: " << options.n << "\nRepeats: " << options.repeats
-              << "\nBit width: " << options.bit_width
-              << "\nMode: " << (options.build_only ? "build-only" : "full")
-              << "\nGenerating input...\n";
+    const bool parallel = options.mode != ExecutionMode::serial;
+    if (parallel) {
+        omp_set_dynamic(0);
+        if (options.threads) omp_set_num_threads(options.threads);
+    }
+    const int threads = parallel ? std::min(omp_get_max_threads(), omp_get_thread_limit()) : 1;
+    const auto mode = mode_name(options.mode);
+    const auto queries = options.build_only ? 0 : options.query_count;
+    const auto length = options.build_only ? 0 : std::min(options.n, options.pattern_length);
+    if (options.csv) {
+        std::cout << std::setprecision(9);
+        if (options.header)
+            std::cout << "mode,threads,size,bit_width,queries,pattern_length,build_only,run,"
+                         "build_ms,count_ms,locate_ms,checksum\n";
+    } else {
+        std::cout << "Execution: " << mode << ", CPU threads: " << threads
+                  << ", size: " << options.n << ", bit width: " << options.bit_width
+                  << ", queries: " << queries << ", pattern length: " << length
+                  << ", repeats: " << options.repeats << '\n';
+    }
     const auto work = make_workload(options);
     std::vector<double> builds, counts, locates;
     for (std::size_t run = 0; run < options.repeats; ++run) {
         const auto start = Clock::now();
-        const FMIndex index(work.text, options.parallel);
+        const FMIndex index(work.text, options.mode);
         const auto build = elapsed_ms(start);
-        builds.push_back(build);
         if (index.size() != options.n)
             throw std::runtime_error("FM-index size verification failed");
 
-        std::cout << "Run " << run + 1 << '/' << options.repeats
-                  << ": FM-index build=" << build << " ms";
-        if (!options.build_only) {
-            const auto times = run_queries(index, work, options.parallel);
-            counts.push_back(times.count);
-            locates.push_back(times.locate);
-            std::cout << ", count=" << times.count << " ms, locate=" << times.locate
-                      << " ms\n  Checksum: " << times.checksum;
+        QueryTimes times;
+        if (!options.build_only)
+            times = run_queries(index, work);
+        if (options.csv) {
+            std::cout << mode << ',' << threads << ',' << options.n << ',' << options.bit_width
+                      << ',' << queries << ',' << length << ',' << options.build_only
+                      << ',' << run + 1 << ',' << build << ',';
+            if (options.build_only) std::cout << ",,";
+            else std::cout << times.count << ',' << times.locate << ',' << times.checksum;
+            std::cout << '\n';
+        } else {
+            builds.push_back(build);
+            std::cout << "Run " << run + 1 << '/' << options.repeats
+                      << ": FM-index build=" << build << " ms";
+            if (!options.build_only) {
+                counts.push_back(times.count);
+                locates.push_back(times.locate);
+                std::cout << ", count=" << times.count << " ms, locate=" << times.locate
+                          << " ms\n  Checksum: " << times.checksum;
+            }
+            std::cout << '\n';
         }
-        std::cout << '\n';
     }
+    if (options.csv) return;
     std::cout << "\n=== FM-index Performance ===\n";
     report("Index build", builds);
     if (!options.build_only) {

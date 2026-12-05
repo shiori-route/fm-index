@@ -1,4 +1,5 @@
 #include "bwt.hpp"
+#include "rotation_sort_cuda.hpp"
 
 #include <algorithm>
 #include <numeric>
@@ -80,14 +81,15 @@ std::vector<std::size_t> sort_rotations(const std::vector<std::uint32_t> &text,
 }
 } // namespace
 
-SymbolBWTResult bwt_transform(const std::vector<std::uint32_t> &text, bool parallel,
+SymbolBWTResult bwt_transform(const std::vector<std::uint32_t> &text, ExecutionMode mode,
                               std::size_t sample_rate) {
   const auto n = text.size();
   if (n == 0)
     return {};
 
-  const bool use_parallel = parallel && n >= parallel_threshold;
-  const auto order = sort_rotations(text, use_parallel);
+  const bool use_parallel = mode != ExecutionMode::serial && n >= parallel_threshold;
+  const auto order = mode == ExecutionMode::cuda
+      ? sort_rotations_cuda(text) : sort_rotations(text, use_parallel);
   SymbolBWTResult result;
   result.last_column.resize(n);
   if (sample_rate != 0)

@@ -1,55 +1,38 @@
 CXX := g++
-
-OMPFLAGS := -fopenmp
+NVCC ?= nvcc
 CPPFLAGS := -Iinclude
-CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wpedantic -MMD -MP
+CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Wpedantic -fopenmp -MMD -MP
+NVCCFLAGS ?= -std=c++17 -O2
 LDFLAGS :=
 LDLIBS :=
 
-TARGET := build/wavelet_demo
+COMMON := main.cpp src/benchmark_options.cpp src/bit_vector.cpp src/wavelet_matrix.cpp src/bwt.cpp src/fm_index.cpp
+OBJECTS := $(COMMON:%.cpp=build/%.o)
+CPU_SORT := build/src/rotation_sort_stub.o
+GPU_OBJECTS := build/src/rotation_sort_cuda.o build/src/cuda_queries.o
 
-LIB_SOURCES := src/bit_vector.cpp src/wavelet_matrix.cpp src/bwt.cpp src/fm_index.cpp
-LIB_OBJECTS := $(patsubst %.cpp,build/%.o,$(LIB_SOURCES))
+.PHONY: all cuda run clean
+all: build/fm_bench
+cuda: build/fm_bench_cuda
 
-MAIN_OBJECT := build/main.o
+build/fm_bench: $(OBJECTS) $(CPU_SORT)
+	$(CXX) -fopenmp $(LDFLAGS) $^ $(LDLIBS) -o $@
 
-TEST_BV_OBJECT := build/tests/test_bit_vector.o
-TEST_WM_OBJECT := build/tests/test_wavelet_matrix.o
-
-ALL_OBJECTS := $(LIB_OBJECTS) $(MAIN_OBJECT) \
-               $(TEST_BV_OBJECT) $(TEST_WM_OBJECT)
-
-DEPS := $(ALL_OBJECTS:.o=.d)
-
-.PHONY: all run clean test test-bit-vector test-matrix
-
-all: $(TARGET)
-
-$(TARGET): $(MAIN_OBJECT) $(LIB_OBJECTS)
-	$(CXX) $(OMPFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
+build/fm_bench_cuda: $(OBJECTS) $(GPU_OBJECTS)
+	$(NVCC) -ccbin $(CXX) -Xcompiler -fopenmp $(LDFLAGS) $^ $(LDLIBS) -o $@
 
 build/%.o: %.cpp
 	@mkdir -p $(dir $@)
-	$(CXX) $(OMPFLAGS) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 
-run: $(TARGET)
-	./$(TARGET)
+build/%.o: %.cu
+	@mkdir -p $(dir $@)
+	$(NVCC) -ccbin $(CXX) $(CPPFLAGS) $(NVCCFLAGS) -MMD -MP -c $< -o $@
 
-test: test-bit-vector test-matrix
-
-build/test_bit_vector: $(TEST_BV_OBJECT) build/src/bit_vector.o
-	$(CXX) $(OMPFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
-
-test-bit-vector: build/test_bit_vector
-	./build/test_bit_vector
-
-build/test_wavelet_matrix: $(TEST_WM_OBJECT) $(LIB_OBJECTS)
-	$(CXX) $(OMPFLAGS) $(LDFLAGS) $^ $(LDLIBS) -o $@
-
-test-matrix: build/test_wavelet_matrix
-	./build/test_wavelet_matrix
+run: build/fm_bench
+	./build/fm_bench $(ARGS)
 
 clean:
 	rm -rf build
 
--include $(DEPS)
+-include $(OBJECTS:.o=.d) $(CPU_SORT:.o=.d) $(GPU_OBJECTS:.o=.d)

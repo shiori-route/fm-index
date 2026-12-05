@@ -18,6 +18,7 @@ public:
   std::size_t size() const noexcept;
 
 private:
+  friend class CudaWaveletIndex; // Upload the packed rank tables once at construction.
   std::size_t size_;
   unsigned height_;
   std::uint32_t max_value_;

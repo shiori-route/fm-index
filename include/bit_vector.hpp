@@ -23,6 +23,7 @@ public:
   std::size_t size() const noexcept;
 
 private:
+  friend class CudaWaveletIndex; // Upload the packed rank tables once at construction.
   std::size_t size_;
   std::vector<std::uint64_t> words_;
   bool rank_ready_ = false;

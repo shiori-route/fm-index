@@ -1,7 +1,25 @@
+# FM-index benchmark on simulated DNA
 
-* _this is an example file you should finish_
-* write problem description, how the algorithm/baseline code works, and where you think you can apply parallel computing
-* if you are looking at this file from Jupyter, you can see the preview by right-clicking on the cell and "Show Markdown Preview"
+The experiment measures index construction, count and locate on 154,478, 4,600,000, 12,000,000 and 100,000,000 bases. A fixed seed generates four equally likely symbols and 2,000 patterns of length eight. Each configuration runs once in a fresh process. The serial baseline uses one CPU thread. OpenMP and CUDA use eight host threads.
+
+Run this cell in the Miyabi notebook after loading the `miyabi` extension. The notebook's working directory should contain the `code/` directory.
+
+```bash
+%%sub
+#PBS -q lecture-mig
+#PBS -W group_list=gt81
+#PBS -l select=1:mpiprocs=1:ompthreads=8
+#PBS -l walltime=00:15:00
+#PBS -j oe
+
+set -eo pipefail
+cd "$PBS_O_WORKDIR/code"
+module purge
+module load nvidia/25.9 cuda/12.9
+python3 benchmark.py experiment
+```
+
+The script compiles for Hopper (SM 90), checks the query checksums across modes, and writes the raw measurements and plot to `results/fm-mig-dna-four-sizes.csv` and `results/fm-mig-dna-four-sizes.svg`. The top row of the figure shows elapsed milliseconds. The bottom row shows speedup over serial for the same input. The first CUDA construction includes initialization. Use `python3 benchmark.py --help` for custom benchmark settings.
 
 # Making Wavelet Matrix from scratch
 
